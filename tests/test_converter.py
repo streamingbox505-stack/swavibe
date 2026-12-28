@@ -140,3 +140,14 @@ class RealConversion(Base):
         info = media.probe(out)
         self.assertEqual((info["video"]["codec_name"], info["audio"]["codec_name"]), ("h264", "aac"))
         data = out.read_bytes(); self.assertLess(data.find(b"moov"), data.find(b"mdat"))
+
+
+class NamingPatternTest(unittest.TestCase):
+    def test_real_names(self):
+        for name, ep in [("Saru=548=DJ MSATI= online=Whatsapp JIUNGE Nasi leo.Avi", 548),
+                         ("1005 JHANAK s2.mp4", 1005), ("MERISSA 001. Bolum =DJ REKI..mp4", 1),
+                         ("NEERJA 109=king sure (2).mp4", 109), ("Incognito (2025Ep01.mp4", 1),
+                         ("SILSILA 01 xvid .avi", 1), ("Hume Tumse Pyaar Kitna72.mp4", 72)]:
+            self.assertEqual(naming.parse(name, "SERIES")["episode"], ep, name)
+        for name in ["12 Feet Deep 2017 HD Baba Mirinda.www.sizoni.com.mp4", "NEERJA 110 1=king sure.mp4"]:
+            self.assertIsNone(naming.parse(name, "SERIES")["episode"], name)
