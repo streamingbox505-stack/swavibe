@@ -1,0 +1,142 @@
+import io, json, pathlib, shutil, subprocess, tempfile, unittest
+from unittest import mock
+from converter import discovery, engine, manifest, media, naming
+from converter.api import AuthRequired
+from converter.util import Blocked, check_url, safe_part
+
+def vid(i, name): return {"id": i, "name": name, "kind": "video", "size": 10}
+def fold(i, name): return {"id": i, "name": name, "kind": "folder"}
+
+class Api:
+    base = "https://swavibe.com"
+    def __init__(self):
+        self.tree = {"root": [[fold("s", "SERIES")], [fold("m", "MOVIES")]],
+                     "s": [[vid("a", "ALL AMERICAN 12A BABU DJ.mpg")], [vid("b", "ALL AMERICAN 12B BABU DJ.mpg")]],
+                     "m": [[vid("c", "Thai Fighters DJ Mack.mp4")]]}
+        self.broken, self.auth = set(), True
+    def library(self, folder=None, offset=0):
+        f = folder or "root"
+        if f in self.broken: raise RuntimeError("HTTP 500")
+        pages = self.tree[f]
+        return {"rootId": "root", "items": pages[offset], "nextOffset": offset + 1 if offset + 1 < len(pages) else None,
+                "breadcrumbs": [], "indexing": {"state": "failed"}}
+    def playback(self, v):
+        if not self.auth: raise AuthRequired("HTTP 401: ingia")
+        return {"state": "ready", "downloadUrl": f"https://cdn.example/{v}"}
+
+class Hub:
+    def __init__(self, repos=("u/one", "u/two")):
+        self.repos, self.data, self.video_commits = list(repos), {r: {} for r in repos}, 0
+        self.fail_upload = False
+    def head(self, r): return "h"
+    def files(self, r): return {p: len(v) for p, v in self.data[r].items()}
+    def read(self, r, p, revision=None): return self.data[r].get(p)
+    def commit(self, r, files, message, parent=None):
+        if any(p.startswith("videos/") for p in files):
+            if self.fail_upload: raise RuntimeError("429 Too Many Requests")
+            self.video_commits += 1
+        for p, v in files.items(): self.data[r][p] = v if isinstance(v, bytes) else v.read_bytes()
+    def sizes(self, r, paths): return {p: len(self.data[r][p]) for p in paths if p in self.data[r]}
+
+def fake_convert(api, url, work, stem, timeout):
+    out = work / f"{stem}.mp4"; out.write_bytes(b"x" * 100); return out
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
+    def run_engine(self, api, hub, **extra):
+        cfg = {"mode": "convert", "confirmed": True, "workdir": self.tmp / "w", "outdir": self.tmp / "o",
+               "run_minutes": 60, "max_movies": 100, "max_episodes": 1000, "repo_limit": 1e9, "max_attempts": 5,
+               "batch_files": 2, "batch_bytes": 1e9, "margin_seconds": 0, **extra}
+        e = engine.Engine(api, hub, cfg, fake_convert); e.run(); return e
+
+class Discovery(Base):
+    def test_recursion_pagination_new_and_rename(self):
+        api, state = Api(), {}
+        discovery.discover(api, state)
+        self.assertEqual(set(state["videos"]), {"a", "b", "c"})
+        api.tree["s"][0].append(vid("d", "ALL AMERICAN 13 BABU DJ.mpg"))
+        api.tree["root"][0] = [fold("s", "SERIES MPYA")]
+        scan = discovery.discover(api, state)
+        self.assertEqual((scan["new_videos"], scan["new_folders"], len(state["folders"])), (1, 0, 3))
+        self.assertEqual(state["folders"]["s"]["name"], "SERIES MPYA")
+    def test_repeating_offset_and_failed_scan_keep_history(self):
+        api, state = Api(), {}
+        discovery.discover(api, state)
+        api.library = lambda folder=None, offset=0: {"rootId": "root", "items": [], "nextOffset": 0, "breadcrumbs": []}
+        scan = discovery.discover(api, state)
+        self.assertEqual(scan["errors"], 1); self.assertEqual(len(state["videos"]), 3)
+    def test_resume(self):
+        api, state = Api(), {}
+        ticks = iter([0, 0, 100])
+        with mock.patch("converter.discovery.time.monotonic", lambda: next(ticks, 100)):
+            discovery.discover(api, state, deadline=50)
+        self.assertIsNone(state["scan"]["finished_at"])
+        discovery.discover(api, state)
+        self.assertEqual(len(state["videos"]), 3)
+
+class Naming(unittest.TestCase):
+    def test_parts(self):
+        a = naming.parse("ALL AMERICAN 12A BABU DJ.mpg", "SERIES")
+        self.assertEqual((a["title"], a["dj"].lower(), a["episode"], a["part"], a["type"]),
+                         ("ALL AMERICAN", "babu dj", 12, 1, "series"))
+        self.assertEqual(naming.parse("ALL AMERICAN 12B BABU DJ.mpg")["part"], 2)
+    def test_no_invention(self):
+        self.assertEqual(naming.parse("Blade Runner 2049.mp4", "MOVIES")["type"], "movie")
+        self.assertIsNone(naming.parse("FIGHT AGAINST EVIL 3.mp4", "MOVIES")["episode"])
+        self.assertIsNotNone(naming.parse("Show Finale.mp4", "SERIES")["review_reason"])
+        self.assertIsNotNone(naming.parse("Show 1 - 12.mp4", "SERIES")["review_reason"])
+
+class Pipeline(Base):
+    def test_upload_manifest_merge_second_run(self):
+        api, hub = Api(), Hub()
+        hub.data["u/one"][engine.MANIFEST] = manifest.dump({"schema": 1, "items": {"old": {"title": "Old", "episodes": [{"media_id": "z", "path": "p"}]}}})
+        e = self.run_engine(api, hub)
+        items = json.loads(hub.data["u/one"][engine.MANIFEST])["items"]
+        self.assertIn("old", items); self.assertEqual(len(items), 3)
+        self.assertEqual(e.done, {"movie": 1, "series": 2})
+        commits = hub.video_commits
+        self.run_engine(api, hub); self.assertEqual(hub.video_commits, commits)
+    def test_401_blocks_conversion(self):
+        api, hub = Api(), Hub(); api.auth = False
+        e = self.run_engine(api, hub)
+        self.assertEqual(hub.video_commits, 0); self.assertIn("401", e.stopped)
+    def test_upload_failure_not_in_manifest(self):
+        hub = Hub(); hub.fail_upload = True
+        self.run_engine(Api(), hub)
+        self.assertNotIn(engine.MANIFEST, hub.data["u/one"])
+        self.assertTrue(json.loads(hub.data["u/one"]["reports/errors-latest.json"])["series"])
+    def test_next_repo_when_full_and_limits(self):
+        hub = Hub(); e = self.run_engine(Api(), hub, repo_limit=250, max_episodes=1)
+        self.assertEqual(e.done, {"movie": 1, "series": 1})
+        shutil.rmtree(self.tmp / "o")
+        hub = Hub(); self.run_engine(Api(), hub, repo_limit=150, batch_files=1)
+        self.assertEqual([sum(p.startswith("videos/") for p in hub.data[r]) for r in hub.repos][1], 1)
+    def test_unconfirmed_never_writes(self):
+        hub = Hub(); self.run_engine(Api(), hub, mode="discover", confirmed=False)
+        self.assertEqual(hub.data, {"u/one": {}, "u/two": {}})
+    def test_bad_manifest_not_overwritten(self):
+        with self.assertRaises(ValueError): manifest.merge(b'{"items": []}', {})
+
+class Safety(unittest.TestCase):
+    def test_private_addresses_and_paths(self):
+        private = lambda *a, **k: [(0, 0, 0, "", ("127.0.0.1", 0))]
+        for url in ("http://x.com/a", "https://x.com/a"):
+            with self.assertRaises(Blocked): check_url(url, private)
+        self.assertNotIn("/", safe_part("../../etc"))
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg haipo")
+class RealConversion(Base):
+    def test_mpg_to_verified_mp4(self):
+        src = self.tmp / "in.mpg"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=d=3:s=320x240", "-f", "lavfi", "-i",
+                        "sine=d=3", "-shortest", str(src)], check=True)
+        class Resp(io.BytesIO):
+            headers = {"Content-Type": "video/mpeg"}
+        class A:
+            host = "swavibe.com"
+            def open(self, url, timeout=0): return Resp(src.read_bytes()), url
+        out = media.convert(A(), "https://cdn.example/in", self.tmp, "t", 120)
+        info = media.probe(out)
+        self.assertEqual((info["video"]["codec_name"], info["audio"]["codec_name"]), ("h264", "aac"))
+        data = out.read_bytes(); self.assertLess(data.find(b"moov"), data.find(b"mdat"))

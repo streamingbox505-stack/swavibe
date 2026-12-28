@@ -1,0 +1,54 @@
+name: Swavibe Converter
+on:
+  schedule:
+    - cron: "0 */5 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [discover, test, convert]
+        default: discover
+      video_id:
+        description: "test: ID ya video (si lazima)"
+        required: false
+concurrency:
+  group: swavibe-converter
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: pip install -r requirements.txt
+      - run: python -m unittest -v
+      - name: Convert
+        run: python -m converter
+        env:
+          MODE: ${{ inputs.mode || vars.SCHEDULE_MODE || 'discover' }}
+          TEST_VIDEO_ID: ${{ inputs.video_id }}
+          WORKDIR: ${{ runner.temp }}/swavibe
+          SWAVIBE_COOKIE: ${{ secrets.SWAVIBE_COOKIE }}
+          SWAVIBE_AUTHORIZATION: ${{ secrets.SWAVIBE_AUTHORIZATION }}
+          DESTINATION_CONFIRMED: ${{ secrets.DESTINATION_CONFIRMED }}
+          HF_REPO_1: ${{ secrets.HF_REPO_1 }}
+          HF_TOKEN_1: ${{ secrets.HF_TOKEN_1 }}
+          HF_REPO_2: ${{ secrets.HF_REPO_2 }}
+          HF_TOKEN_2: ${{ secrets.HF_TOKEN_2 }}
+          HF_REPO_3: ${{ secrets.HF_REPO_3 }}
+          HF_TOKEN_3: ${{ secrets.HF_TOKEN_3 }}
+          HF_REPO_4: ${{ secrets.HF_REPO_4 }}
+          HF_TOKEN_4: ${{ secrets.HF_TOKEN_4 }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ripoti-${{ github.run_id }}
+          path: |
+            out/report.json
+            out/errors.json
+          if-no-files-found: ignore
