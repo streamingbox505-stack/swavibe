@@ -1,7 +1,8 @@
 import gzip, json, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from . import manifest, media, naming
+import random
+from . import groups, manifest, media, naming
 from .api import AuthRequired
 from .util import Blocked, now, safe_part, scrub, sha
 
@@ -21,6 +22,7 @@ class Engine:
         self.deadline = time.monotonic() + cfg["run_minutes"] * 60
         self.done = {"movie": 0, "series": 0}
         self.stopped = None
+        self.reclassified = 0
 
     # ---------- state ----------
     def load(self):
@@ -46,14 +48,66 @@ class Engine:
                     self.existing[path] = (repo, size)
 
     def pick_repo(self, size):
-        for repo in self.hub.repos:                 # jaza ya kwanza, kisha inayofuata
+        k = (self.cfg.get("shard") or 0) % len(self.hub.repos)
+        for repo in self.hub.repos[k:] + self.hub.repos[:k]:    # kila shard ina repo yake kwanza
             if self.used[repo] + size <= self.cfg["repo_limit"]:
                 return repo
         raise RuntimeError("repo zote zimefika kikomo")
 
+    # ---------- marekebisho ----------
+    def parse(self, vid, v):
+        if not hasattr(self, "grouped"):
+            self.grouped = groups.find([(i, x["name"], x.get("folder_path", ""))
+                                        for i, x in self.state["videos"].items()])
+        override = self.cfg.get("overrides", {}).get(vid)
+        if not override and vid in self.grouped:
+            return dict(self.grouped[vid])
+        return naming.parse(v["name"], v.get("folder_path", ""), override)
+
+    # ---------- shards ----------
+    def state_path(self):
+        return f"state/shard-{self.cfg['shard']}.json.gz" if self.cfg.get("shard") is not None else STATE
+
+    def mine(self, vid):
+        shard = self.cfg.get("shard")
+        return shard is None or int(sha(vid), 16) % self.cfg["shards"] == shard
+
+    def overlay(self, numbers):
+        """Chukua matokeo ya shards na kuyaweka juu ya state kuu."""
+        for n in numbers:
+            data = self.hub.read(self.hub.repos[0], f"state/shard-{n}.json.gz")
+            if data:
+                for vid, v in json.loads(gzip.decompress(data))["videos"].items():
+                    if vid in self.state["videos"] and self.state["videos"][vid]["status"] != "ready":
+                        self.state["videos"][vid] = v
+
+    def packed_shard(self):
+        if self.cfg.get("shard") is None:
+            return self.packed_state()
+        return gzip.compress(json.dumps({"videos": {k: v for k, v in self.state["videos"].items()
+                                                    if self.mine(k)}}, ensure_ascii=False).encode())
+
+    def reclassify(self):
+        """Video 'ready' zilizowekwa kama movie lakini ni series: hamisha kwenye manifest (bila ku-convert)."""
+        moves, additions = {}, {}
+        for vid, v in self.state["videos"].items():
+            if v["status"] != "ready" or (v.get("meta") or {}).get("type") != "movie":
+                continue
+            meta = self.parse(vid, v)
+            if meta["type"] != "series" or meta["review_reason"]:
+                continue
+            old = v.get("item_id")
+            v.update(meta=meta, item_id=naming.item_id(meta, v["folder_id"], vid))
+            iid, item = self.entry(vid, v, v["repo_id"], v["hf_path"])
+            moves[sha("swavibe:" + vid)] = old
+            additions.setdefault(iid, {**item, "episodes": []})["episodes"] += item["episodes"]
+        if additions:
+            self.publish(additions, moves)
+        self.reclassified = len(moves)
+
     # ---------- uteuzi ----------
     def queue(self):
-        overrides, t = self.cfg.get("overrides", {}), now()
+        t = now()
         picked = []
         for vid, v in sorted(self.state["videos"].items(), key=lambda kv: (kv[1].get("path", ""), kv[0])):
             if self.cfg.get("only_video") and vid != self.cfg["only_video"]:
@@ -62,7 +116,9 @@ class Engine:
                 continue
             if v["status"] == "failed" and (v["attempts"] >= self.cfg["max_attempts"] or (v.get("next_attempt_at") or "") > t):
                 continue
-            meta = naming.parse(v["name"], v.get("folder_path", ""), overrides.get(vid))
+            if not self.mine(vid):
+                continue
+            meta = self.parse(vid, v)
             if meta["review_reason"]:
                 v.update(status="needs_review", error=meta["review_reason"], meta=meta)
                 continue
@@ -146,21 +202,21 @@ class Engine:
                 if out:
                     out.unlink(missing_ok=True)     # tayari imethibitishwa au itarudiwa
 
-    def publish(self, additions):
+    def publish(self, additions, moves=None):
         main = self.hub.repos[0]
-        for attempt in range(3):
+        for attempt in range(30):
             head = self.hub.head(main)
-            doc = manifest.merge(self.hub.read(main, MANIFEST, head), additions)
+            doc = manifest.merge(self.hub.read(main, MANIFEST, head), additions, moves)
             try:
                 self.hub.commit(main, {MANIFEST: manifest.dump(doc),
                                        EXPORT: manifest.dump(manifest.export(doc, main)),
-                                       STATE: self.packed_state()},
+                                       self.state_path(): self.packed_shard()},
                                 f"swavibe: manifest ({self.run_id})", parent=head)
                 break
             except Exception:
-                if attempt == 2:
+                if attempt == 29:
                     raise
-                time.sleep(5)
+                time.sleep(random.uniform(2, 20))     # shard nyingine iliandika kwanza
         back = json.loads(self.hub.read(main, MANIFEST))
         for iid, item in additions.items():
             have = {e["media_id"] for e in back["items"].get(iid, {}).get("episodes", [])}
@@ -176,6 +232,8 @@ class Engine:
 
     def convert_all(self):
         self.scan_repos()
+        if self.cfg.get("shard") is None:
+            self.reclassify()
         cap = {"movie": self.cfg["max_movies"], "series": self.cfg["max_episodes"]}
         auth_errors, failures, since = 0, 0, None
         for vid in self.queue():
@@ -227,7 +285,7 @@ class Engine:
                    "wrote_to_hf": self.writable, "scan_complete": bool(scan.get("finished_at")),
                    "scan_folder_errors": scan.get("errors"), "new_videos": scan.get("new_videos"),
                    "folders": len(self.state.get("folders", {})), "videos": len(videos), "status_counts": counts,
-                   "ready_this_run": self.done, "repo_bytes": self.used, "indexing": indexing,
+                   "ready_this_run": self.done, "movie_to_series": self.reclassified, "repo_bytes": self.used, "indexing": indexing,
                    "warning": ("Orodha ya Swavibe inaweza kuwa ya zamani/isiyokamilika"
                                if indexing.get("state") == "failed" else None),
                    "stopped": self.stopped or scan.get("auth_error")}
@@ -242,7 +300,10 @@ class Engine:
         mode = self.cfg["mode"]
         if mode != "discover" and not self.writable:
             raise SystemExit("Weka HF_REPO_1, HF_TOKEN_1 na DESTINATION_CONFIRMED=yes kwanza")
-        limit = self.deadline if mode == "discover" else time.monotonic() + self.cfg["run_minutes"] * 24
+        shard, prepare = self.cfg.get("shard"), self.cfg.get("prepare")
+        if self.hub and self.cfg.get("shards", 1) > 1:
+            self.overlay(range(self.cfg["shards"]) if shard is None else [shard])
+        limit = self.deadline if mode == "discover" or prepare else time.monotonic() + self.cfg["run_minutes"] * 24
         last = [time.monotonic(), time.monotonic()]
         def checkpoint():
             if time.monotonic() - last[0] > 120:
@@ -250,19 +311,25 @@ class Engine:
                 if self.writable and last[0] - last[1] > 600:
                     self.hub.commit(self.hub.repos[0], {STATE: data}, "swavibe: checkpoint")
                     last[1] = last[0]
-        scan = discover(self.api, self.state, limit, checkpoint)
-        self.packed_state()
+        scan = {}
+        if shard is None:
+            scan = discover(self.api, self.state, limit, checkpoint)
+            self.packed_state()
         try:
-            if mode != "discover" and not scan.get("auth_error"):
+            if prepare and self.writable:
+                self.scan_repos()
+                self.reclassify()
+            elif mode != "discover" and not scan.get("auth_error"):
                 self.convert_all()
         finally:
             summary, errors = self.report()
             if self.writable:
+                tag = "" if shard is None else f"-{shard}"
                 self.hub.commit(self.hub.repos[0], {
-                    STATE: self.packed_state(),
-                    "reports/latest.json": manifest.dump(summary),
-                    "reports/errors-latest.json": manifest.dump(errors),
-                    f"reports/errors/{self.run_id}.json": manifest.dump(errors)}, f"swavibe: ripoti {self.run_id}")
+                    self.state_path(): self.packed_shard(),
+                    f"reports/latest{tag}.json": manifest.dump(summary),
+                    f"reports/errors-latest{tag}.json": manifest.dump(errors),
+                    f"reports/errors/{self.run_id}{tag}.json": manifest.dump(errors)}, f"swavibe: ripoti {self.run_id}")
         if mode == "test" and sum(self.done.values()) != 1:
             raise SystemExit("Jaribio la video moja HALIJAPITA; angalia errors.json")
         return summary

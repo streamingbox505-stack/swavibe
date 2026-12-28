@@ -142,7 +142,45 @@ class RealConversion(Base):
         data = out.read_bytes(); self.assertLess(data.find(b"moov"), data.find(b"mdat"))
 
 
+class Reclassify(Base):
+    def test_ready_movie_moves_to_series_without_reupload(self):
+        api, hub = Api(), Hub()
+        api.tree["m"] = [[vid("c", "Saru=548=DJ MSATI.avi")]]
+        with mock.patch.object(naming, "EP_NAME", naming.re.compile("(?!)")), mock.patch("converter.groups.find", lambda v: {}):
+            self.run_engine(api, hub)
+        commits = hub.video_commits
+        e = self.run_engine(api, hub)
+        items = json.loads(hub.data["u/one"][engine.MANIFEST])["items"]
+        self.assertEqual((e.reclassified, hub.video_commits), (1, commits))
+        self.assertEqual([i["type"] for i in items.values()], ["series", "series"])
+
+class Shards(Base):
+    def test_shards_cover_all_once(self):
+        api, hub = Api(), Hub()
+        self.run_engine(api, hub, shards=2, prepare=True)
+        for n in (0, 1):
+            self.run_engine(api, hub, shards=2, shard=n)
+        eps = manifest.export(json.loads(hub.data["u/one"][engine.MANIFEST]), "u/one")
+        self.assertEqual(len(eps), 3)
+        self.assertEqual(len({e["media_id"] for e in eps}), 3)
+
+class Groups(unittest.TestCase):
+    def test_siblings_and_dates(self):
+        from converter import groups
+        from converter.dates import folder_date
+        got = groups.find([(str(n), f"SA DUGO 0{n} dj mkalidayo.mp4", "f") for n in (1, 2, 3)]
+                          + [("a", "Heat 1.mp4", "f"), ("b", "Heat 2.mp4", "f")])
+        self.assertEqual(sorted(got), ["1", "2", "3"])
+        self.assertEqual(folder_date("2026A/03/2026/23/03/2026/x"), "2026-03-23")
+
 class NamingPatternTest(unittest.TestCase):
+    def test_series_signals(self):
+        for name, folder in [("Saru=548=DJ MSATI.avi", "X"), ("Kisasi=206.avi", "X"),
+                             ("Kitu 05.mp4", "MIENDELEZO HD"), ("Rang 12.mp4", "Kuch Rang 1 360 dj")]:
+            self.assertEqual(naming.parse(name, folder)["type"], "series", name)
+        for name, folder in [("John Wick=4.mp4", "X"), ("Heat.mp4", "MOVIES 1-100"), ("Heat.mp4", "J3 1/09/2023")]:
+            self.assertEqual(naming.parse(name, folder)["type"], "movie", name)
+
     def test_real_names(self):
         for name, ep in [("Saru=548=DJ MSATI= online=Whatsapp JIUNGE Nasi leo.Avi", 548),
                          ("1005 JHANAK s2.mp4", 1005), ("MERISSA 001. Bolum =DJ REKI..mp4", 1),

@@ -4,7 +4,15 @@ from .util import sha
 
 DJS = sorted(json.loads((pathlib.Path(__file__).parent / "djs.json").read_text()), key=len, reverse=True)
 EXT = re.compile(r"\.(mp4|m4v|mkv|avi|mpe?g|vob|mov|ts|webm|wmv|flv|3gp|m3u8)$", re.I)
-SERIES_DIR = re.compile(r"\b(series|seasons?|tamthilia)\b", re.I)
+SERIES_DIR = re.compile(r"\b(series|seasons?|tamthilia|miendelezo|mwendelezo)\b", re.I)
+# folder yenye range ya episodes: "1-360", "1 205final", "S1-S3"
+EP_RANGE = re.compile(r"(?<![\d/-])\b0?1\s*(?:-|to|\s)\s*(?!(?:19|20)\d\d)\d{2,4}(?![\d/])|\bS\d\s*-\s*S\d\b", re.I)
+# alama za episode kwenye jina: "=548=", "=206" mwishoni, "001 Bolum"
+EP_NAME = re.compile(r"=\s*\d{1,4}\s*=|=\s*\d{2,4}\s*$|\b\d{1,4}\W*bolum\b", re.I)
+
+def series_folder(path):
+    return bool(SERIES_DIR.search(path)) or any(
+        EP_RANGE.search(p) and not re.search(r"movies?\b", p, re.I) for p in path.split("/"))
 
 # watermark na maneno yasiyo sehemu ya jina
 NOISE = re.compile(r"www[. ]\S+?[. ]com\b|=?\s*online\s*=.*$|\bsam(?=\s+www)|whats\s?app.*$|\b0\d{9}\b|~\d+\s*$|\b(?:xvid|mpeg4|hd|final)\b|\(\d\)\s*$", re.I)
@@ -26,7 +34,7 @@ def parse(name, folder_path="", override=None):
     text = re.sub(r"\[\s*\]|\(\s*\)", " ", text)
     season = episode = part = None
     reason = None
-    series = bool(SERIES_DIR.search(folder_path))
+    series = series_folder(folder_path) or bool(EP_NAME.search(text.strip()))
 
     m, text = _take(r"\bS(\d{1,2})\s*E(\d{1,4})([A-C])?\b", text)
     if m:

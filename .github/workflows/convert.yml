@@ -17,7 +17,7 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  run:
+  prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -30,6 +30,8 @@ jobs:
       - name: Convert
         run: python -m converter
         env:
+          SHARDS: 8
+          PREPARE: ${{ (inputs.mode || vars.SCHEDULE_MODE) == 'convert' && 'yes' || 'no' }}
           MODE: ${{ inputs.mode || vars.SCHEDULE_MODE || 'discover' }}
           TEST_VIDEO_ID: ${{ inputs.video_id }}
           WORKDIR: ${{ runner.temp }}/swavibe
@@ -44,10 +46,70 @@ jobs:
           HF_TOKEN_3: ${{ secrets.HF_TOKEN_3 }}
           HF_REPO_4: ${{ secrets.HF_REPO_4 }}
           HF_TOKEN_4: ${{ secrets.HF_TOKEN_4 }}
+          HF_REPO_5: ${{ secrets.HF_REPO_5 }}
+          HF_TOKEN_5: ${{ secrets.HF_TOKEN_5 }}
+          HF_REPO_6: ${{ secrets.HF_REPO_6 }}
+          HF_TOKEN_6: ${{ secrets.HF_TOKEN_6 }}
+          HF_REPO_7: ${{ secrets.HF_REPO_7 }}
+          HF_TOKEN_7: ${{ secrets.HF_TOKEN_7 }}
+          HF_REPO_8: ${{ secrets.HF_REPO_8 }}
+          HF_TOKEN_8: ${{ secrets.HF_TOKEN_8 }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ripoti-${{ github.run_id }}
+          name: ripoti-${{ github.run_id }}-prepare
+          path: |
+            out/report.json
+            out/errors.json
+          if-no-files-found: ignore
+  convert:
+    needs: prepare
+    if: ${{ (inputs.mode || vars.SCHEDULE_MODE) == 'convert' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: pip install -r requirements.txt
+      - run: python -m unittest -v
+      - name: Convert
+        run: python -m converter
+        env:
+          SHARDS: 8
+          SHARD: ${{ matrix.shard }}
+          MODE: ${{ inputs.mode || vars.SCHEDULE_MODE || 'discover' }}
+          TEST_VIDEO_ID: ${{ inputs.video_id }}
+          WORKDIR: ${{ runner.temp }}/swavibe
+          SWAVIBE_COOKIE: ${{ secrets.SWAVIBE_COOKIE }}
+          SWAVIBE_AUTHORIZATION: ${{ secrets.SWAVIBE_AUTHORIZATION }}
+          DESTINATION_CONFIRMED: ${{ secrets.DESTINATION_CONFIRMED }}
+          HF_REPO_1: ${{ secrets.HF_REPO_1 }}
+          HF_TOKEN_1: ${{ secrets.HF_TOKEN_1 }}
+          HF_REPO_2: ${{ secrets.HF_REPO_2 }}
+          HF_TOKEN_2: ${{ secrets.HF_TOKEN_2 }}
+          HF_REPO_3: ${{ secrets.HF_REPO_3 }}
+          HF_TOKEN_3: ${{ secrets.HF_TOKEN_3 }}
+          HF_REPO_4: ${{ secrets.HF_REPO_4 }}
+          HF_TOKEN_4: ${{ secrets.HF_TOKEN_4 }}
+          HF_REPO_5: ${{ secrets.HF_REPO_5 }}
+          HF_TOKEN_5: ${{ secrets.HF_TOKEN_5 }}
+          HF_REPO_6: ${{ secrets.HF_REPO_6 }}
+          HF_TOKEN_6: ${{ secrets.HF_TOKEN_6 }}
+          HF_REPO_7: ${{ secrets.HF_REPO_7 }}
+          HF_TOKEN_7: ${{ secrets.HF_TOKEN_7 }}
+          HF_REPO_8: ${{ secrets.HF_REPO_8 }}
+          HF_TOKEN_8: ${{ secrets.HF_TOKEN_8 }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ripoti-${{ github.run_id }}-${{ matrix.shard }}
           path: |
             out/report.json
             out/errors.json

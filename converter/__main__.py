@@ -7,7 +7,7 @@ def env(name, default=""):
 
 def main():
     repos = []
-    for i in range(1, 5):
+    for i in range(1, 9):
         repo, token = env(f"HF_REPO_{i}"), env(f"HF_TOKEN_{i}")
         if bool(repo) != bool(token):
             raise SystemExit(f"HF_REPO_{i} na HF_TOKEN_{i} lazima ziwekwe pamoja")
@@ -27,6 +27,9 @@ def main():
            "batch_files": int(env("BATCH_FILES", "20")), "batch_bytes": float(env("BATCH_GB", "4")) * 1e9,
            "margin_seconds": 900, "only_video": env("TEST_VIDEO_ID"),
            "overrides": json.loads(path.read_text()) if path.exists() else {}}
+    shards = int(env("SHARDS", "1"))
+    cfg.update(shards=shards, prepare=env("PREPARE") == "yes",
+               shard=int(env("SHARD")) if env("SHARD") and shards > 1 else None)
     if cfg["mode"] not in ("discover", "test", "convert"):
         raise SystemExit("MODE: discover, test au convert")
     if cfg["mode"] == "test":
