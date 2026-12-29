@@ -88,22 +88,24 @@ class Engine:
                                                     if self.mine(k)}}, ensure_ascii=False).encode())
 
     def reclassify(self):
-        """Video 'ready' zilizowekwa kama movie lakini ni series: hamisha kwenye manifest (bila ku-convert)."""
-        moves, additions = {}, {}
+        """Rekebisha video 'ready' kwenye manifest (movie→series, jina, episode) bila ku-convert tena."""
+        moves, additions, to_series = {}, {}, 0
         for vid, v in self.state["videos"].items():
-            if v["status"] != "ready" or (v.get("meta") or {}).get("type") != "movie":
+            if v["status"] != "ready":
                 continue
             meta = self.parse(vid, v)
-            if meta["type"] != "series" or meta["review_reason"]:
+            old_meta = v.get("meta") or {}
+            if meta["review_reason"] or meta == old_meta:
                 continue
             old = v.get("item_id")
+            to_series += old_meta.get("type") == "movie" and meta["type"] == "series"
             v.update(meta=meta, item_id=naming.item_id(meta, v["folder_id"], vid))
             iid, item = self.entry(vid, v, v["repo_id"], v["hf_path"])
             moves[sha("swavibe:" + vid)] = old
             additions.setdefault(iid, {**item, "episodes": []})["episodes"] += item["episodes"]
         if additions:
             self.publish(additions, moves)
-        self.reclassified = len(moves)
+        self.reclassified = to_series
 
     # ---------- uteuzi ----------
     def queue(self):
@@ -130,7 +132,8 @@ class Engine:
         m = v["meta"]
         iid = v.setdefault("item_id", naming.item_id(m, v["folder_id"], vid))
         return iid, {"title": m["title"], "dj": m["dj"], "source": "SWAVIBE", "type": m["type"], "episodes": [{
-            "media_id": sha("swavibe:" + vid), "season": m["season"], "episode": m["episode"], "part": m["part"],
+            "media_id": sha("swavibe:" + vid), "season": m["season"], "episode": m["episode"], "episode_end": m.get("episode_end"),
+            "part": m["part"], "final": m.get("final", False),
             "path": path, "repo": repo, "source_video_id": vid, "raw_name": v["name"],
             "folder_path": v.get("folder_path", "")}]}
 

@@ -146,7 +146,8 @@ class Reclassify(Base):
     def test_ready_movie_moves_to_series_without_reupload(self):
         api, hub = Api(), Hub()
         api.tree["m"] = [[vid("c", "Saru=548=DJ MSATI.avi")]]
-        with mock.patch.object(naming, "EP_NAME", naming.re.compile("(?!)")), mock.patch("converter.groups.find", lambda v: {}):
+        real = naming.parse
+        with mock.patch.object(naming, "parse", lambda n, *a, **k: {**real(n, *a, **k), **({"type": "movie", "episode": None} if n.startswith("Saru") else {})}), mock.patch("converter.groups.find", lambda v: {}):
             self.run_engine(api, hub)
         commits = hub.video_commits
         e = self.run_engine(api, hub)
@@ -181,11 +182,48 @@ class NamingPatternTest(unittest.TestCase):
         for name, folder in [("John Wick=4.mp4", "X"), ("Heat.mp4", "MOVIES 1-100"), ("Heat.mp4", "J3 1/09/2023")]:
             self.assertEqual(naming.parse(name, folder)["type"], "movie", name)
 
+    def test_user_examples(self):
+        for name, want in [("Tumse Pyaar Kitna167. Baba", (167, None, None)),
+                           ("BEPANAH PYAAR 251 260 w", (251, 260, None)),
+                           ("BEPANAH 187 (a) www.sizoni.com.avi", (187, None, 1))]:
+            x = naming.parse(name, "SERIES")
+            self.assertEqual((x["episode"], x["episode_end"], x["part"]), want, name)
+
+    def test_user_examples_2(self):
+        # (jina, type, season, episode, part, final)
+        for name, *want in [
+                ("Sherwood E02 \u201dThe Future Robin Hood.av", "series", None, 2, None, False),
+                ("The Queens Men 22 OppaJohs +255710", "series", None, 22, None, False),
+                ("Hume Tumse Pyaar Kitna167. Baba", "series", None, 167, None, False),
+                ('UDARIAN 221=Didas ancleD tuma neno niunge whastp no .mp4",', "series", None, 221, None, False),
+                ("Inspiring Generation 18", "series", None, 18, None, False),
+                ("Incarnation Of Money 24 Final.dj", "series", None, 24, None, True),
+                ("BINTI SIMBA a", "movie", None, None, 1, False),
+                ("avatar.the.last.airbender.s01", "series", 1, 1, None, False),
+                ("QAHAR NO1..avi", "movie", None, None, 1, False),
+                ("BABY NO1..a", "movie", None, None, 1, False),
+                ("Blind Waters a xvi", "movie", None, None, 1, False),
+                ("Law of Revenge Kisasi=235 2.a", "series", None, 235, None, False),
+                ("BOSS'S WIFE 03 VASCO", "series", None, 3, None, False)]:
+            x = naming.parse(name, "SERIES")
+            self.assertEqual([x[k] for k in ("type", "season", "episode", "part", "final")], want, name)
+            self.assertIsNone(x["review_reason"], name)
+
+    def test_polygamist_and_bongo(self):
+        x = naming.parse("polygamist S1.mpg", "NAZZARENO")
+        self.assertEqual((x["type"], x["season"], x["episode"], x["review_reason"]), ("series", 1, None, None))
+        x = naming.parse("ZERISH Bongo Movie Mpya 2025.mp4", "TAMTHILIA YOUTUBE")
+        self.assertEqual((x["type"], x["review_reason"]), ("movie", None))
+
     def test_real_names(self):
         for name, ep in [("Saru=548=DJ MSATI= online=Whatsapp JIUNGE Nasi leo.Avi", 548),
                          ("1005 JHANAK s2.mp4", 1005), ("MERISSA 001. Bolum =DJ REKI..mp4", 1),
                          ("NEERJA 109=king sure (2).mp4", 109), ("Incognito (2025Ep01.mp4", 1),
                          ("SILSILA 01 xvid .avi", 1), ("Hume Tumse Pyaar Kitna72.mp4", 72)]:
             self.assertEqual(naming.parse(name, "SERIES")["episode"], ep, name)
-        for name in ["12 Feet Deep 2017 HD Baba Mirinda.www.sizoni.com.mp4", "NEERJA 110 1=king sure.mp4"]:
+        for name in ["12 Feet Deep 2017 HD Baba Mirinda.www.sizoni.com.mp4"]:
             self.assertIsNone(naming.parse(name, "SERIES")["episode"], name)
+        for name, first, last in [("NEERJA 110 1=king sure.mp4", 110, 111), ("Agent Jag=179 80.Mp4", 179, 180),
+                                  ("JIN KAMAN = 333 4 King sure.Mp4", 333, 334)]:
+            x = naming.parse(name, "SERIES")
+            self.assertEqual((x["episode"], x["episode_end"]), (first, last), name)
