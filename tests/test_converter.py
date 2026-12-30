@@ -227,3 +227,65 @@ class NamingPatternTest(unittest.TestCase):
                                   ("JIN KAMAN = 333 4 King sure.Mp4", 333, 334)]:
             x = naming.parse(name, "SERIES")
             self.assertEqual((x["episode"], x["episode_end"]), (first, last), name)
+
+
+class DownloadRetry(Base):
+    """Link za CDN (ticket) huisha; kila jaribio lazima lichukue link mpya."""
+    def run_custom(self, converter, api=None, **extra):
+        api = api or Api()
+        hub = Hub()
+        cfg = {"mode": "convert", "confirmed": True, "workdir": self.tmp / "w", "outdir": self.tmp / "o",
+               "run_minutes": 60, "max_movies": 100, "max_episodes": 1000, "repo_limit": 1e9, "max_attempts": 5,
+               "batch_files": 2, "batch_bytes": 1e9, "margin_seconds": 0, **extra}
+        e = engine.Engine(api, hub, cfg, converter); e.run(); return e, api, hub
+
+    def test_502_and_403_retry_with_fresh_link(self):
+        import urllib.error
+        calls = []
+        class Cdn(Api):
+            n = 0
+            def playback(self, vid):
+                Cdn.n += 1
+                return {"state": "ready", "downloadUrl": f"https://cdn.example/{vid}.avi?ticket=t{Cdn.n}"}
+        def conv(api, url, work, stem, timeout):
+            calls.append(url)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(url, 502, "Bad Gateway", {}, io.BytesIO(b"<html>502</html>"))
+            if len(calls) == 2:
+                raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b"Playback link expired"))
+            return fake_convert(api, url, work, stem, timeout)
+        with mock.patch("converter.engine.time.sleep", lambda s: None):
+            e, api, hub = self.run_custom(conv, api=Cdn(), only_video="c")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([c.split("ticket=")[1] for c in calls], ["t1", "t2", "t3"])   # ticket mpya kila jaribio
+        self.assertEqual(e.done["movie"], 1)
+
+    def test_expired_link_fails_only_after_all_attempts(self):
+        import urllib.error
+        calls = []
+        class Cdn(Api):
+            def playback(self, vid):
+                return {"state": "ready", "downloadUrl": "https://cdn.example/x.avi?ticket=expired"}
+        def conv(api, url, work, stem, timeout):
+            calls.append(url)
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b"Playback link expired"))
+        with mock.patch("converter.engine.time.sleep", lambda s: None):
+            e, api, hub = self.run_custom(conv, api=Cdn(), only_video="c", download_attempts=3)
+        self.assertEqual(len(calls), 3)
+        v = e.state["videos"]["c"]
+        self.assertEqual(v["status"], "failed")
+        self.assertIn("403", v["error"])
+        self.assertIn("Playback link expired", v["error"])
+        self.assertNotIn("ticket=expired", v["error"])
+        self.assertNotIn("ticket", v["source_url"])
+
+    def test_drm_is_not_retried(self):
+        calls = []
+        class Cdn(Api):
+            def playback(self, vid):
+                return {"state": "ready", "downloadUrl": "https://cdn.example/x.m3u8"}
+        def conv(api, url, work, stem, timeout):
+            calls.append(url)
+            raise Blocked("video ina DRM; haiguswi")
+        e, api, hub = self.run_custom(conv, api=Cdn(), only_video="c")
+        self.assertEqual((len(calls), e.state["videos"]["c"]["status"]), (1, "blocked"))
