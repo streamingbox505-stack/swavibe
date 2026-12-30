@@ -1,4 +1,5 @@
-import gzip, json, time
+import gzip, http.client, json, socket, time
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import random
@@ -10,6 +11,27 @@ STATE = "state/state.json.gz"
 MANIFEST = "manifest/serving.json"
 EXPORT = "manifest/export.json"
 WAITING = ("unprepared", "queued", "processing", "preparing", "pending")
+TRANSIENT = (401, 403, 408, 425, 429, 500, 502, 503, 504)
+
+def transient(e):
+    """Kosa la muda: link/ticket imeisha, CDN imesumbua, au mtandao umekatika."""
+    if isinstance(e, Blocked) or isinstance(e, AuthRequired):
+        return False
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code in TRANSIENT
+    if isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError, socket.timeout,
+                      http.client.HTTPException)):
+        return True
+    return "download haijakamilika" in str(e) or "link si video" in str(e)
+
+def describe(e):
+    if isinstance(e, urllib.error.HTTPError):
+        try:
+            body = e.read(200).decode("utf-8", "replace").strip()
+        except Exception:
+            body = ""
+        return f"HTTP Error {e.code}: {e.reason}" + (f" ({body})" if body else "")
+    return str(e)
 
 class Engine:
     def __init__(self, api, hub, cfg, converter=media.convert):
@@ -149,17 +171,9 @@ class Engine:
             self.pending.append((vid, repo, path, None, size))
             return
         v["status"] = "converting"
-        play = self.api.playback(vid)
-        state = str(play.get("state") or "").lower()
-        url = play.get("downloadUrl") or play.get("streamUrl")
-        if state in WAITING or not url:
-            v.update(status="waiting_source", error=f"state={state or 'haipo'}; hakuna link ya media")
+        out = self.download(vid)
+        if out is None:                             # chanzo bado hakiko tayari
             return
-        if url.startswith("/"):
-            url = self.api.base + url
-        v["source_url"] = url.split("?")[0]
-        remaining = self.deadline - time.monotonic()
-        out = self.convert(self.api, url, self.work, sha(vid), max(60, remaining))
         size = out.stat().st_size
         try:
             repo = self.pick_repo(size)
@@ -170,6 +184,31 @@ class Engine:
         self.used[repo] += size
         v["status"] = "uploading"
         self.pending.append((vid, repo, path, out, size))
+
+    def download(self, vid):
+        """Pakua kwa link mpya ya playback kila jaribio (ticket za CDN huisha muda)."""
+        v = self.state["videos"][vid]
+        attempts = int(self.cfg.get("download_attempts", 4))
+        for attempt in range(attempts):
+            play = self.api.playback(vid)
+            state = str(play.get("state") or "").lower()
+            url = play.get("downloadUrl") or play.get("streamUrl")
+            if state in WAITING or not url:
+                v.update(status="waiting_source", error=f"state={state or 'haipo'}; hakuna link ya media")
+                return None
+            if url.startswith("/"):
+                url = self.api.base + url
+            v["source_url"] = url.split("?")[0]
+            remaining = self.deadline - time.monotonic()
+            try:
+                return self.convert(self.api, url, self.work, sha(vid), max(60, remaining))
+            except Exception as e:
+                if not transient(e) or attempt == attempts - 1:
+                    if isinstance(e, (Blocked, AuthRequired)):
+                        raise
+                    raise RuntimeError(describe(e)) from e
+                time.sleep(min(5 * 2 ** attempt, 60))
+        raise RuntimeError("download imeshindwa")
 
     def flush(self):
         if not self.pending:
